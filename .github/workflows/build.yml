@@ -1,0 +1,28 @@
+name: Build Geode Mod
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "**"
+
+jobs:
+  build:
+    name: Android64
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the mod
+        id: build
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          target: Android64
+          sdk: given   # версия Geode берётся из mod.json (6.2.0)
+
+      - name: Upload .geode
+        uses: actions/upload-artifact@v7
+        with:
+          name: fpbuffer-android64
+          path: ${{ steps.build.outputs.build-output }}
