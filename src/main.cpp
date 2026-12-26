@@ -3,14 +3,17 @@
 #include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/binding/CCMenuItemSpriteExtra.hpp>
 #include <Geode/binding/CCMenuItemToggler.hpp>
-#include <Geode/binding/UILayer.hpp>
+#include <Geode/binding/PlayLayer.hpp>
+#include <Geode/modify/CCTouchDispatcher.hpp>
+#include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
-#include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PlayerObject.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <string>
+#include <unordered_set>
 
 using namespace geode::prelude;
 
@@ -48,7 +51,11 @@ static void saveConfig() {
     mod->setSavedValue<int64_t>("to", c.to);
 }
 
-static void refreshButtons();
+static bool buttonShown() {
+    return Mod::get()->getSettingValue<bool>("show-button");
+}
+
+static void refreshButton();
 
 // ───────────────────────── Меню настроек ─────────────────────────
 
@@ -59,6 +66,7 @@ protected:
     CCLabelBMFont* m_fromLabel = nullptr;
     CCLabelBMFont* m_toLabel = nullptr;
     CCMenu* m_menu = nullptr;
+    ButtonSprite* m_hideSprite = nullptr;
 
     CCLabelBMFont* addLabel(char const* text, float x, float y, float scale) {
         auto label = CCLabelBMFont::create(text, "bigFont.fnt");
@@ -88,7 +96,7 @@ protected:
     }
 
     bool init() {
-        if (!geode::Popup::init(360.f, 260.f)) return false;
+        if (!geode::Popup::init(360.f, 290.f)) return false;
 
         this->setID("settings-popup"_spr);
         this->setTitle("Frame-Perfect Buffer");
@@ -97,19 +105,19 @@ protected:
         m_menu->setPosition({0.f, 0.f});
         m_mainLayer->addChild(m_menu);
 
-        addLabel("Enabled", 130.f, 205.f, 0.5f);
-        addToggle(250.f, 205.f, cfg().enabled, menu_selector(SettingsPopup::onEnabled));
+        addLabel("Enabled", 130.f, 235.f, 0.5f);
+        addToggle(250.f, 235.f, cfg().enabled, menu_selector(SettingsPopup::onEnabled));
 
-        m_modeLabel = addLabel("", 150.f, 170.f, 0.45f);
-        addToggle(300.f, 170.f, cfg().holdMode, menu_selector(SettingsPopup::onMode));
+        m_modeLabel = addLabel("", 150.f, 200.f, 0.45f);
+        addToggle(300.f, 200.f, cfg().holdMode, menu_selector(SettingsPopup::onMode));
 
-        addLabel("Buffer frames", 75.f, 130.f, 0.4f);
-        addStep("-", 160.f, 130.f, 0, -1);
-        m_framesLabel = addLabel("", 205.f, 130.f, 0.6f);
-        addStep("+", 250.f, 130.f, 0, 1);
+        addLabel("Buffer frames", 75.f, 160.f, 0.4f);
+        addStep("-", 160.f, 160.f, 0, -1);
+        m_framesLabel = addLabel("", 205.f, 160.f, 0.6f);
+        addStep("+", 250.f, 160.f, 0, 1);
 
         for (int field = 1; field <= 2; ++field) {
-            float y = field == 1 ? 88.f : 46.f;
+            float y = field == 1 ? 118.f : 76.f;
             addLabel(field == 1 ? "From %" : "To %", 45.f, y, 0.4f);
             addStep("-5", 105.f, y, field, -5);
             addStep("-1", 150.f, y, field, -1);
@@ -119,7 +127,14 @@ protected:
             addStep("+5", 300.f, y, field, 5);
         }
 
-        addLabel("1 frame = 1 physics tick (240 TPS)", 180.f, 16.f, 0.25f);
+        m_hideSprite = ButtonSprite::create("HIDE BUTTON", "bigFont.fnt", "GJ_button_06.png", 0.7f);
+        auto hide = CCMenuItemSpriteExtra::create(
+            m_hideSprite, this, menu_selector(SettingsPopup::onHide)
+        );
+        hide->setPosition({180.f, 38.f});
+        m_menu->addChild(hide);
+
+        addLabel("1 frame = 1 physics tick (240 TPS)", 180.f, 12.f, 0.25f);
         refresh();
         return true;
     }
@@ -130,13 +145,20 @@ protected:
         m_framesLabel->setString(std::to_string(c.frames).c_str());
         m_fromLabel->setString(std::to_string(c.from).c_str());
         m_toLabel->setString(std::to_string(c.to).c_str());
+        m_hideSprite->setString(buttonShown() ? "HIDE BUTTON" : "SHOW BUTTON");
     }
 
     void onEnabled(CCObject* sender) {
         // в колбэке isToggled() ещё возвращает старое состояние
         cfg().enabled = !static_cast<CCMenuItemToggler*>(sender)->isToggled();
         saveConfig();
-        refreshButtons();
+        refreshButton();
+    }
+
+    void onHide(CCObject*) {
+        Mod::get()->setSettingValue<bool>("show-button", !buttonShown());
+        refreshButton();
+        refresh();
     }
 
     void onMode(CCObject* sender) {
@@ -179,25 +201,40 @@ public:
     }
 };
 
-// ───────────────────────── Плавающая кнопка ─────────────────────────
+// ───────────────────────── Глобальная кнопка ─────────────────────────
 
-class FloatingButton : public CCLayer {
+static void openSettings() {
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!scene || typeinfo_cast<CCTransitionScene*>(scene)) return;
+    if (scene->getChildByID("settings-popup"_spr)) return;
+
+    // в уровне сначала пауза, чтобы не разбиться
+    if (auto pl = PlayLayer::get(); pl && !pl->m_isPaused && !pl->m_hasCompletedLevel) {
+        pl->pauseGame(false);
+    }
+    if (auto popup = SettingsPopup::create()) popup->show();
+}
+
+// Узел в OverlayManager. Касания он получает из хука CCTouchDispatcher ниже.
+class FloatingButton : public CCNode {
     static constexpr float SIZE = 36.f;
     static constexpr float DRAG_THRESHOLD = 6.f;
 
-    bool m_inPause = false;
-    bool m_dragged = false;
+    CCLabelBMFont* m_label = nullptr;
     CCPoint m_touchStart;
     CCPoint m_grabOffset;
-    CCLabelBMFont* m_label = nullptr;
+    int m_dragTouch = -1;
+    bool m_dragged = false;
 
-    bool init(bool inPause) {
-        if (!CCLayer::init()) return false;
-        m_inPause = inPause;
+    std::unordered_set<int> m_fingers;
+    std::chrono::steady_clock::time_point m_threeSince;
+    bool m_threeActive = false;
+    bool m_threeFired = false;
 
-        this->ignoreAnchorPointForPosition(false);
-        this->setAnchorPoint({0.5f, 0.5f});
+    bool init() override {
+        if (!CCNode::init()) return false;
         this->setContentSize({SIZE, SIZE});
+        this->setAnchorPoint({0.5f, 0.5f});
         this->setID("floating-button"_spr);
 
         auto circle = CCDrawNode::create();
@@ -211,11 +248,11 @@ class FloatingButton : public CCLayer {
         m_label->setPosition({SIZE / 2, SIZE / 2});
         this->addChild(m_label);
 
-        (inPause ? s_pauseButton : s_gameButton) = this;
-
-        this->loadPosition();
-        this->refresh();
-        this->setTouchEnabled(true);
+        auto win = CCDirector::get()->getWinSize();
+        float x = Mod::get()->getSavedValue<double>("button-x", 40.0);
+        float y = Mod::get()->getSavedValue<double>("button-y", win.height / 2);
+        this->setPosition(clampToScreen({x, y}));
+        this->schedule(schedule_selector(FloatingButton::checkFingers));
         return true;
     }
 
@@ -227,113 +264,127 @@ class FloatingButton : public CCLayer {
         };
     }
 
-    void savePosition() {
-        Mod::get()->setSavedValue<double>("button-x", this->getPositionX());
-        Mod::get()->setSavedValue<double>("button-y", this->getPositionY());
+    void checkFingers(float) {
+        if (!m_threeActive || m_threeFired) return;
+        auto held = std::chrono::steady_clock::now() - m_threeSince;
+        if (held >= std::chrono::milliseconds(1500)) {
+            m_threeFired = true;
+            openSettings();
+        }
     }
 
-    void openSettings() {
-        // открыли во время игры: сначала пауза, чтобы не умереть
-        if (!m_inPause) {
-            if (auto pl = PlayLayer::get()) pl->pauseGame(false);
-        }
-        if (auto popup = SettingsPopup::create()) popup->show();
+    void updateFingers() {
+        bool three = m_fingers.size() >= 3;
+        if (three && !m_threeActive) m_threeSince = std::chrono::steady_clock::now();
+        if (!three) m_threeFired = false;
+        m_threeActive = three;
     }
 
 public:
-    static inline FloatingButton* s_gameButton = nullptr;
-    static inline FloatingButton* s_pauseButton = nullptr;
+    static inline FloatingButton* s_instance = nullptr;
 
-    static FloatingButton* create(bool inPause) {
-        auto ret = new FloatingButton();
-        if (ret->init(inPause)) {
-            ret->autorelease();
-            return ret;
+    static void ensure() {
+        if (s_instance) return;
+        auto button = new FloatingButton();
+        if (!button->init()) {
+            delete button;
+            return;
         }
-        delete ret;
-        return nullptr;
+        button->autorelease();
+        s_instance = button;
+        OverlayManager::get()->addChild(button, 1000);
+        button->refresh();
     }
 
     ~FloatingButton() override {
-        if (s_gameButton == this) s_gameButton = nullptr;
-        if (s_pauseButton == this) s_pauseButton = nullptr;
-    }
-
-    void loadPosition() {
-        auto win = CCDirector::get()->getWinSize();
-        float x = Mod::get()->getSavedValue<double>("button-x", 40.0);
-        float y = Mod::get()->getSavedValue<double>("button-y", win.height / 2);
-        this->setPosition(clampToScreen({x, y}));
+        if (s_instance == this) s_instance = nullptr;
     }
 
     void refresh() {
+        this->setVisible(buttonShown());
         m_label->setColor(cfg().enabled ? ccColor3B{120, 255, 120} : ccColor3B{170, 170, 170});
     }
 
-    // пока открыта пауза, игровая копия кнопки скрыта
-    void onEnter() override {
-        CCLayer::onEnter();
-        if (m_inPause && s_gameButton) s_gameButton->setVisible(false);
-    }
+    // true: касание принадлежит кнопке и не должно дойти до игры
+    bool handleTouch(CCTouch* touch, unsigned int type) {
+        int id = touch->getID();
+        auto pos = touch->getLocation();
+        bool ended = type == CCTOUCHENDED || type == CCTOUCHCANCELLED;
 
-    void onExit() override {
-        if (m_inPause && s_gameButton) {
-            s_gameButton->loadPosition();
-            s_gameButton->setVisible(true);
+        if (type == CCTOUCHBEGAN) m_fingers.insert(id);
+        else if (ended) m_fingers.erase(id);
+        this->updateFingers();
+
+        if (type == CCTOUCHBEGAN) {
+            auto scene = CCDirector::get()->getRunningScene();
+            bool popupOpen = scene && scene->getChildByID("settings-popup"_spr);
+            if (m_dragTouch != -1 || popupOpen || !buttonShown()) return false;
+            if (ccpDistance(pos, this->getPosition()) > SIZE * 0.7f) return false;
+            m_dragTouch = id;
+            m_dragged = false;
+            m_touchStart = pos;
+            m_grabOffset = this->getPosition() - pos;
+            return true;
         }
-        CCLayer::onExit();
-    }
 
-    void registerWithTouchDispatcher() override {
-        // выше UILayer и проглатывает касание: тап по кнопке не даёт прыжок
-        CCTouchDispatcher::get()->addTargetedDelegate(this, -500, true);
-    }
+        if (id != m_dragTouch) return false;
 
-    bool ccTouchBegan(CCTouch* touch, CCEvent*) override {
-        if (!this->isVisible() || !this->getParent()) return false;
-        if (CCScene::get()->getChildByID("settings-popup"_spr)) return false;
+        if (type == CCTOUCHMOVED) {
+            if (m_dragged || ccpDistance(pos, m_touchStart) >= DRAG_THRESHOLD) {
+                m_dragged = true;
+                this->setPosition(clampToScreen(pos + m_grabOffset));
+            }
+            return true;
+        }
 
-        auto pos = this->getParent()->convertToNodeSpace(touch->getLocation());
-        if (ccpDistance(pos, this->getPosition()) > SIZE * 0.7f) return false;
-
-        m_dragged = false;
-        m_touchStart = touch->getLocation();
-        m_grabOffset = this->getPosition() - pos;
+        m_dragTouch = -1;
+        if (m_dragged) {
+            Mod::get()->setSavedValue<double>("button-x", this->getPositionX());
+            Mod::get()->setSavedValue<double>("button-y", this->getPositionY());
+        }
+        else if (type == CCTOUCHENDED) {
+            queueInMainThread([] { openSettings(); });
+        }
         return true;
-    }
-
-    void ccTouchMoved(CCTouch* touch, CCEvent*) override {
-        if (!m_dragged && ccpDistance(touch->getLocation(), m_touchStart) < DRAG_THRESHOLD) return;
-        m_dragged = true;
-        auto pos = this->getParent()->convertToNodeSpace(touch->getLocation());
-        this->setPosition(clampToScreen(pos + m_grabOffset));
-    }
-
-    void ccTouchEnded(CCTouch*, CCEvent*) override {
-        if (m_dragged) this->savePosition();
-        else this->openSettings();
-    }
-
-    void ccTouchCancelled(CCTouch*, CCEvent*) override {
-        if (m_dragged) this->savePosition();
     }
 };
 
-static void refreshButtons() {
-    if (FloatingButton::s_gameButton) FloatingButton::s_gameButton->refresh();
-    if (FloatingButton::s_pauseButton) FloatingButton::s_pauseButton->refresh();
+static void refreshButton() {
+    if (FloatingButton::s_instance) FloatingButton::s_instance->refresh();
 }
 
-// ───────────────────────── Буфер кликов ─────────────────────────
+$on_mod(Loaded) {
+    listenForSettingChanges<bool>("show-button", [](bool) { refreshButton(); });
+}
 
-// Корабль, волна (m_isDart), НЛО (m_isBird), свинг: клик работает везде
+class $modify(CCTouchDispatcher) {
+    void touches(CCSet* set, CCEvent* event, unsigned int type) {
+        auto button = FloatingButton::s_instance;
+        if (!button || !set) return CCTouchDispatcher::touches(set, event, type);
+
+        auto rest = new CCSet();
+        for (auto it = set->begin(); it != set->end(); ++it) {
+            auto touch = static_cast<CCTouch*>(*it);
+            if (!button->handleTouch(touch, type)) rest->addObject(touch);
+        }
+        if (rest->count() > 0) CCTouchDispatcher::touches(rest, event, type);
+        rest->release();
+    }
+};
+
+class $modify(MenuLayer) {
+    bool init() {
+        if (!MenuLayer::init()) return false;
+        FloatingButton::ensure();
+        return true;
+    }
+};
+
+// ───────────────────────── Action Retry ─────────────────────────
+
+// Корабль, волна, НЛО и свинг: клик работает в любой момент, повторять нечего
 static bool isFlyingMode(PlayerObject* p) {
     return p->m_isShip || p->m_isDart || p->m_isBird || p->m_isSwing;
-}
-
-static bool canActNow(PlayerObject* p) {
-    bool touchingRing = p->m_touchingRings && p->m_touchingRings->count() > 0;
-    return isFlyingMode(p) || p->m_isOnGround || touchingRing;
 }
 
 static bool inPercentRange(PlayerObject* p) {
@@ -345,12 +396,20 @@ static bool inPercentRange(PlayerObject* p) {
     return percent >= cfg().from && percent <= cfg().to;
 }
 
-class $modify(BufferPlayer, PlayerObject) {
+// скорость "вверх" с учётом гравитации
+static double upVelocity(PlayerObject* p) {
+    return p->m_isUpsideDown ? -p->m_yVelocity : p->m_yVelocity;
+}
+
+class $modify(RetryPlayer, PlayerObject) {
     struct Fields {
-        int ticksLeft = 0;        // сколько тиков ещё живёт отложенный клик
-        bool held = false;        // палец всё ещё на экране
-        bool releaseNext = false; // отпустить синтетический тап на следующем тике
-        bool injecting = false;   // защита от рекурсии
+        int retryTicksLeft = 0;
+        bool held = false;      // настоящий палец на экране
+        bool synthetic = false; // наше повторное нажатие ещё не отпущено
+        bool skipCheck = false; // дать физике один тик после настоящего клика
+        bool injecting = false;
+        bool wasUpsideDown = false;
+        double oldUpVelocity = 0.0;
     };
 
     bool isGamePlayer() {
@@ -365,114 +424,112 @@ class $modify(BufferPlayer, PlayerObject) {
         m_fields->injecting = false;
     }
 
+    void remember() {
+        m_fields->wasUpsideDown = m_isUpsideDown;
+        m_fields->oldUpVelocity = upVelocity(this);
+    }
+
+    // прыжок, орб, шар или паук
+    bool clickWorked() {
+        if (m_ringJumpedSincePress) return true;
+        if (m_isUpsideDown != m_fields->wasUpsideDown) return true;
+        double now = upVelocity(this);
+        // приземление даёт около 0, поэтому прыжком не считается
+        return now > 1.0 && now - m_fields->oldUpVelocity > 1.0;
+    }
+
+    void stopRetry() {
+        m_fields->retryTicksLeft = 0;
+        m_fields->skipCheck = false;
+        if (m_fields->synthetic) {
+            m_fields->synthetic = false;
+            if (!m_fields->held) inject(false);
+        }
+    }
+
     bool pushButton(PlayerButton button) {
-        if (button != PlayerButton::Jump || !isGamePlayer() || m_fields->injecting) {
+        if (button != PlayerButton::Jump || m_fields->injecting || !isGamePlayer()) {
             return PlayerObject::pushButton(button);
         }
 
-        // настоящий клик пришёл раньше, чем отпустился синтетический
-        if (m_fields->releaseNext) {
-            m_fields->releaseNext = false;
-            inject(false);
-        }
+        stopRetry();
+        remember();
 
-        // проверяем ДО оригинала: он может сразу активировать орб
-        bool actsNow = canActNow(this);
+        // оригинальный клик всегда и без задержек
         bool result = PlayerObject::pushButton(button);
-
         m_fields->held = true;
-        bool shouldBuffer = !actsNow && cfg().enabled && inPercentRange(this);
-        m_fields->ticksLeft = shouldBuffer ? cfg().frames : 0;
+
+        if (cfg().enabled && cfg().frames > 0 && !isFlyingMode(this)
+            && inPercentRange(this) && !clickWorked()) {
+            m_fields->retryTicksLeft = cfg().frames;
+            m_fields->skipCheck = true;
+        }
         return result;
     }
 
     bool releaseButton(PlayerButton button) {
         if (button == PlayerButton::Jump && !m_fields->injecting) {
-            m_fields->held = false; // отложенный клик при этом сохраняется
+            m_fields->held = false;
+            m_fields->synthetic = false;
+            // HOLD: повторяем, только пока палец на экране
+            if (cfg().holdMode) m_fields->retryTicksLeft = 0;
         }
         return PlayerObject::releaseButton(button);
     }
 
-    void tickBuffer() {
-        if (m_fields->releaseNext) {
-            m_fields->releaseNext = false;
-            if (!m_fields->held) inject(false);
-        }
-        if (m_fields->ticksLeft <= 0) return;
+    void retryStep() {
+        if (m_fields->retryTicksLeft <= 0 && !m_fields->synthetic) return;
 
-        // клик уже потрачен игрой на орб, либо мод выключен / игрок мёртв
-        if (!cfg().enabled || m_isDead || m_ringJumpedSincePress) {
-            m_fields->ticksLeft = 0;
+        if (!cfg().enabled || m_isDead || isFlyingMode(this)) return stopRetry();
+
+        if (m_fields->skipCheck) {
+            m_fields->skipCheck = false;
             return;
         }
+        // сработал клик с прошлого тика
+        if (clickWorked()) return stopRetry();
+        if (m_fields->retryTicksLeft <= 0) return stopRetry();
 
-        if (!canActNow(this)) {
-            --m_fields->ticksLeft;
-            return;
-        }
+        --m_fields->retryTicksLeft;
 
-        // окно открылось
-        m_fields->ticksLeft = 0;
+        // отпускаем, чтобы следующее нажатие считалось новым
+        inject(false);
+        remember();
+        inject(true);
+        m_fields->synthetic = !m_fields->held;
 
-        if (!m_fields->held) {
-            // быстрый тап: нажимаем сейчас, отпускаем через тик
-            inject(true);
-            m_fields->releaseNext = true;
-        }
-        else if (cfg().holdMode) {
-            // палец зажат: свежее нажатие, отпустит сам игрок
-            inject(false);
-            inject(true);
-        }
-        // Tap-режим с зажатым пальцем: ничего, это обрабатывает сама игра
+        // орб активируется прямо внутри pushButton
+        if (clickWorked()) stopRetry();
     }
 
-    void clearBuffer() {
-        m_fields->ticksLeft = 0;
-        if (m_fields->releaseNext) {
-            m_fields->releaseNext = false;
-            if (!m_fields->held) inject(false);
-        }
+    void playerDestroyed(bool noEffects) {
+        stopRetry();
+        PlayerObject::playerDestroyed(noEffects);
     }
 };
 
-// processCommands вызывается на каждом физическом шаге (postUpdate — только раз за кадр экрана)
 class $modify(GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
-        auto pl = PlayLayer::get();
-        if (!isHalfTick && pl && static_cast<GJBaseGameLayer*>(pl) == this) {
-            if (m_player1) static_cast<BufferPlayer*>(m_player1)->tickBuffer();
-            if (m_player2) static_cast<BufferPlayer*>(m_player2)->tickBuffer();
-        }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+
+        auto pl = PlayLayer::get();
+        if (isHalfTick || !pl || static_cast<GJBaseGameLayer*>(pl) != this) return;
+
+        if (m_player1) static_cast<RetryPlayer*>(m_player1)->retryStep();
+        if (m_player2) {
+            auto second = static_cast<RetryPlayer*>(m_player2);
+            if (m_gameState.m_isDualMode) second->retryStep();
+            else second->stopRetry();
+        }
     }
 };
 
-// ───────────────────────── Хуки слоёв ─────────────────────────
+// ───────────────────────── Сброс при смерти ─────────────────────────
 
 class $modify(PlayLayer) {
-    bool init(GJGameLevel* level, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, dontCreateObjects)) return false;
-        if (m_uiLayer) {
-            if (auto button = FloatingButton::create(false)) {
-                m_uiLayer->addChild(button, 1000);
-            }
-        }
-        return true;
-    }
-
     void resetLevel() {
+        if (m_player1) static_cast<RetryPlayer*>(m_player1)->stopRetry();
+        if (m_player2) static_cast<RetryPlayer*>(m_player2)->stopRetry();
         PlayLayer::resetLevel();
-        if (m_player1) static_cast<BufferPlayer*>(m_player1)->clearBuffer();
-        if (m_player2) static_cast<BufferPlayer*>(m_player2)->clearBuffer();
-    }
-};
-
-class $modify(PauseLayer) {
-    void customSetup() {
-        PauseLayer::customSetup();
-        if (auto button = FloatingButton::create(true)) {
-            this->addChild(button, 1000);
-        }
     }
 };
