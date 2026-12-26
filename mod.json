@@ -1,0 +1,12 @@
+{
+    "geode": "6.2.0",
+    "gd": {
+        "android": "2.2091",
+        "win": "2.2091"
+    },
+    "id": "author.fpbuffer",
+    "name": "Frame-Perfect Buffer",
+    "version": "v1.0.0",
+    "developer": "author",
+    "description": "Click buffer / input assist with a percent range and a floating touch button."
+}
