@@ -451,8 +451,8 @@ class $modify(GJBaseGameLayer) {
 // ───────────────────────── Хуки слоёв ─────────────────────────
 
 class $modify(PlayLayer) {
-    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
         if (m_uiLayer) {
             if (auto button = FloatingButton::create(false)) {
                 m_uiLayer->addChild(button, 1000);
